@@ -36,6 +36,19 @@ def _iou(a, b):
     return w * h / max(1, area(a) + area(b) - w * h)
 
 
+def _is_deformed(bt, has_mask):
+    """Détecte une déformation géométrique (bouteille écrasée ou forme anormale)."""
+    x1, y1, x2, y2 = bt["box"]
+    ratio = (x2 - x1) / max(1, y2 - y1)
+    if ratio > 0.65 or ratio < 0.18:
+        return True
+    if has_mask:
+        hull_area = cv2.contourArea(cv2.convexHull(bt["poly"]))
+        if hull_area > 0 and cv2.contourArea(bt["poly"]) / hull_area < 0.82:
+            return True
+    return False
+
+
 def parse(r, w, h, threshold):
     """Transforme la sortie YOLO en (bouteilles, défauts).
     Accepte un modèle de segmentation (masques) ou de détection (rectangles)."""
@@ -66,6 +79,9 @@ def parse(r, w, h, threshold):
         bh = y2 - y1
         if x1 <= 2 or x2 >= w - 2:
             continue
+        if (y1 > 2 and y2 < h - 2 and _is_deformed(bt, r.masks is not None)
+                and not any(f["type"] == "crumbled" and _iou(f["box"], bt["box"]) > 0.3 for f in found)):
+            found.append({**bt, "type": "crumbled", "conf": max(threshold, 0.85)})
         for name, miss, top, bottom in (("cap", "no-cap", y1 - 0.1 * bh, y1 + 0.25 * bh),
                                         ("label", "no-label", y1, y2)):
             if name not in r.names.values() or (name == "cap" and y1 <= 2):
