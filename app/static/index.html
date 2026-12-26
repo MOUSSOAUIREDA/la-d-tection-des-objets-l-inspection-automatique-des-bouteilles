@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inspection de bouteilles</title>
+<style>
+:root{--bg:#0f141a;--card:#19212b;--line:#2b3744;--txt:#e8edf2;--mut:#93a1b0;--ok:#2fbf71;--ko:#ef4d4d;--acc:#4da3ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0 auto 0 0}h2{font-size:13px;color:var(--mut);margin:0 0 8px}
+button,.file{background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit}
+button:hover,.file:hover{border-color:var(--acc)}input[type=file]{display:none}
+main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(280px,1fr);gap:16px;padding:16px}
+@media(max-width:820px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:16px}
+img,video{width:100%;border-radius:8px;display:block;background:#000}
+video{max-height:220px}
+#status{font-size:24px;font-weight:700;padding:10px;border-radius:8px;text-align:center;background:var(--line)}
+#status.defective{background:var(--ko);color:#fff}#status.not_defective{background:var(--ok);color:#06210f}
+.bar{height:10px;background:var(--line);border-radius:5px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--acc)}
+.row{display:flex;justify-content:space-between;margin:10px 0 4px}
+.counts{display:flex;gap:24px;font-size:13px;color:var(--mut)}.counts b{display:block;font-size:24px;color:var(--txt)}
+ul{padding-left:18px;margin:0}
+#history{display:flex;flex-wrap:wrap;gap:8px}
+#history figure{margin:0;width:110px;cursor:pointer;font-size:12px}
+#history img{border:3px solid var(--ok)}#history .defective img{border-color:var(--ko)}
+.hide{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>Inspection de bouteilles · YOLO26n-seg</h1>
+  <label class="file">Importer une vidéo<input id="video" type="file" accept="video/*"></label>
+  <button id="cam">Caméra</button>
+  <label class="file">Importer une image<input id="image" type="file" accept="image/*"></label>
+  <button id="stop">Arrêter</button>
+  <label>Seuil <b id="thv">0.25</b> <input id="th" type="range" min="0.05" max="0.9" step="0.05" value="0.25"></label>
+</header>
+<main>
+  <div>
+    <div class="card"><h2>Image analysée avec masque superposé <span id="fps"></span></h2>
+      <img id="overlay" alt="Importez une vidéo, une image, ou activez la caméra"></div>
+    <div class="card hide" id="srcCard"><h2>Source</h2><video id="player" muted playsinline controls></video></div>
+    <div class="card"><h2>Historique des bouteilles (cliquez pour revoir)</h2><div id="history"></div></div>
+  </div>
+  <aside>
+    <div class="card">
+      <div id="status">En attente</div>
+      <div class="row"><span>Score d'anomalie</span><b id="score">–</b></div><div class="bar"><i id="bar"></i></div>
+      <div class="row"><span>Type de défaut</span><b id="type">–</b></div>
+    </div>
+    <div class="card"><h2>Pourquoi ce résultat ?</h2><ul id="why"></ul></div>
+    <div class="card"><h2>Masque de segmentation</h2><img id="mask" alt="Masque"></div>
+    <div class="card counts"><div>Bouteilles<b id="nAll">0</b></div><div>Conformes<b id="nOk">0</b></div><div>Défectueuses<b id="nKo">0</b></div></div>
+    <button id="export">Exporter l'historique (JSON)</button>
+  </aside>
+</main>
+<script>
+const $=id=>document.getElementById(id), player=$('player'), canvas=document.createElement('canvas');
+let session=0, stream=null, url=null, tracks=[], history=[], lastImage=null;
+
+function show(r){
+  $('overlay').src=r.image; $('mask').src=r.mask;
+  const s=$('status'); s.className=r.status||'';
+  s.textContent=r.status==='defective'?'DÉFECTUEUSE':r.status==='not_defective'?'CONFORME':'Aucune bouteille';
+  $('score').textContent=r.anomaly_score.toFixed(2);
+  $('bar').style.width=r.anomaly_score*100+'%';
+  $('bar').style.background=r.status==='defective'?'var(--ko)':'var(--acc)';
+  $('type').textContent=r.defect_type||'aucun';
+  $('why').replaceChildren(...r.explanation.map(t=>Object.assign(document.createElement('li'),{textContent:t})));
+}
+async function analyze(blob){
+  const f=new FormData(); f.append('file',blob,'image.jpg'); f.append('threshold',$('th').value);
+  const res=await fetch('/api/analyze',{method:'POST',body:f});
+  if(!res.ok) throw new Error('Erreur serveur '+res.status);
+  return res.json();
+}
+// Suivi simple : une bouteille = une ligne d'historique, avec son pire résultat.
+function track(r,now){
+  for(const t of tracks) t.used=false;
+  for(const b of r.bottles){
+    if(!b.full) continue;
+    const x=(b.box[0]+b.box[2])/2, y=(b.box[1]+b.box[3])/2, size=b.box[2]-b.box[0];
+    let best=null, d=size*0.9;
+    for(const t of tracks){const k=Math.hypot(t.x-x,t.y-y); if(!t.used&&k<d){best=t;d=k;}}
+    if(!best){best={n:0,score:-1};tracks.push(best);}
+    Object.assign(best,{x,y,used:true,seen:now}); best.n++;
+    if(b.anomaly_score>best.score){best.score=b.anomaly_score;best.b=b;best.r=r;}
+  }
+  for(const t of tracks.filter(t=>now-t.seen>1.2)) finish(t);
+  tracks=tracks.filter(t=>now-t.seen<=1.2);
+}
+// Découpe une image (data URL) autour d'une bouteille.
+function crop(src,box,type){
+  return new Promise(ok=>{const im=new Image();im.onload=()=>{
+    const x=Math.max(0,box[0]-20),y=Math.max(0,box[1]-30),w=Math.min(im.width,box[2]+20)-x,h=Math.min(im.height,box[3]+20)-y;
+    const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(im,x,y,w,h,0,0,w,h);
+    ok(c.toDataURL(type,0.92));};im.src=src;});
+}
+async function finish(t){
+  if(t.n<2 && !t.single) return;
+  const b=t.b;
+  const [image,mask]=await Promise.all([crop(t.r.image,b.box,'image/jpeg'),crop(t.r.mask,b.box,'image/png')]);
+  const item={id:history.length+1,time:new Date().toISOString(),status:b.status,anomaly_score:b.anomaly_score,defect_type:b.defect_type,explanation:b.explanation,mask,image};
+  history.push(item);
+  const fig=document.createElement('figure'), img=new Image();
+  fig.className=item.status; img.src=item.image;
+  fig.append(img,`#${item.id} ${item.defect_type||'conforme'}`);
+  fig.onclick=()=>{stop();show(item);};
+  $('history').prepend(fig);
+  const ko=history.filter(h=>h.status==='defective').length;
+  $('nAll').textContent=history.length; $('nKo').textContent=ko; $('nOk').textContent=history.length-ko;
+}
+function flush(){tracks.forEach(finish);tracks=[];}
+function stop(){
+  session++; player.pause();
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;player.srcObject=null;}
+  flush();
+}
+async function loop(my){
+  while(my===session){
+    if(player.ended){flush();break;}
+    if(player.paused||player.readyState<2){await new Promise(r=>setTimeout(r,100));continue;}
+    const scale=Math.min(1,960/player.videoWidth);
+    canvas.width=player.videoWidth*scale; canvas.height=player.videoHeight*scale;
+    canvas.getContext('2d').drawImage(player,0,0,canvas.width,canvas.height);
+    const now=stream?performance.now()/1000:player.currentTime, t0=performance.now();
+    try{
+      const r=await analyze(await new Promise(ok=>canvas.toBlob(ok,'image/jpeg',0.9)));
+      if(my!==session) break;
+      show(r); track(r,now);
+      $('fps').textContent=`· ${(1000/(performance.now()-t0)).toFixed(1)} images/s analysées`;
+    }catch(e){$('status').textContent=e.message;break;}
+  }
+}
+async function play(){
+  $('srcCard').classList.remove('hide');
+  const my=session;
+  try{await player.play();}catch(e){$('status').textContent='Lecture impossible';return;}
+  loop(my);
+}
+$('video').onchange=e=>{const f=e.target.files[0];if(!f)return;stop();if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(f);player.src=url;e.target.value='';play();};
+$('cam').onclick=async()=>{stop();try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});}catch(e){$('status').textContent='Caméra refusée';return;}player.removeAttribute('src');player.srcObject=stream;play();};
+$('image').onchange=async e=>{const f=e.target.files[0];if(!f)return;stop();e.target.value='';
+  try{const r=await analyze(f);show(r);for(const b of r.bottles)finish({single:true,n:1,b,r});}catch(x){$('status').textContent=x.message;}};
+$('stop').onclick=stop;
+$('th').oninput=e=>$('thv').textContent=(+e.target.value).toFixed(2);
+$('export').onclick=()=>{const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(history,null,1)],{type:'application/json'}));
+  a.download='inspection.json';a.click();};
+</script>
+</body>
+</html>

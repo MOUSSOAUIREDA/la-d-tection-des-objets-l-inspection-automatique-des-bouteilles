@@ -1,0 +1,17 @@
+names:
+- cap
+- crumbled
+- label
+- no-cap
+- not-crumbled
+nc: 5
+path: C:\Users\pc\Desktop\bottle-app\dataset3
+roboflow:
+  license: CC BY 4.0
+  project: product-defect-detection-i79dc
+  url: https://universe.roboflow.com/final-project-e2pr3/product-defect-detection-i79dc/dataset/1
+  version: 1
+  workspace: final-project-e2pr3
+test: test/images
+train: train/images
+val: valid/images
